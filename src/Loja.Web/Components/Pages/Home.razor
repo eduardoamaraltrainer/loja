@@ -1,0 +1,66 @@
+@page "/"
+@inject ICatalogClient Catalog
+@inject CartService Cart
+
+<PageTitle>Loja Moongy</PageTitle>
+
+<h1>Produtos</h1>
+
+<div class="toolbar">
+    <input type="search" placeholder="Pesquisar produtos…" @bind="search" @bind:event="oninput" @bind:after="LoadAsync" />
+</div>
+
+@if (error is not null)
+{
+    <p class="alert">@error</p>
+}
+else if (products is null)
+{
+    <p>A carregar…</p>
+}
+else if (products.Count == 0)
+{
+    <p>Nenhum produto encontrado.</p>
+}
+else
+{
+    <div class="grid">
+        @foreach (var p in products)
+        {
+            <ProductCard @key="p.Id" Product="p" OnAdd="AddToCart" />
+        }
+    </div>
+}
+
+@if (message is not null)
+{
+    <p class="toast">@message</p>
+}
+
+@code {
+    private IReadOnlyList<ProductDto>? products;
+    private string? search;
+    private string? error;
+    private string? message;
+
+    protected override Task OnInitializedAsync() => LoadAsync();
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            error = null;
+            products = await Catalog.GetProductsAsync(search);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or CatalogApiException or TaskCanceledException)
+        {
+            error = "Não foi possível carregar os produtos. Tente novamente mais tarde.";
+        }
+    }
+
+    private void AddToCart(ProductDto product)
+    {
+        Cart.Add(product);
+        message = $"'{product.Name}' adicionado ao carrinho.";
+    }
+}

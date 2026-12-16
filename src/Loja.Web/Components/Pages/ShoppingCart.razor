@@ -1,0 +1,94 @@
+@page "/carrinho"
+@inject CartService Cart
+@inject ICatalogClient Catalog
+
+<PageTitle>Carrinho · Loja Moongy</PageTitle>
+
+<h1>Carrinho</h1>
+
+@if (order is not null)
+{
+    <div class="success">
+        <h2>Encomenda #@order.Id confirmada!</h2>
+        <p>Obrigado, @order.CustomerName. Total: <strong>@order.Total.ToString("C", Culture)</strong></p>
+        <a class="btn" href="/">Continuar a comprar</a>
+    </div>
+}
+else if (Cart.Count == 0)
+{
+    <p>O carrinho está vazio. <a href="/">Ver produtos</a></p>
+}
+else
+{
+    <table class="table">
+        <thead><tr><th>Produto</th><th>Preço</th><th>Qtd.</th><th>Subtotal</th><th></th></tr></thead>
+        <tbody>
+            @foreach (var line in Cart.Lines)
+            {
+                <tr @key="line.Product.Id">
+                    <td>@line.Product.Name</td>
+                    <td>@line.Product.Price.ToString("C", Culture)</td>
+                    <td>
+                        <input type="number" min="0" max="@line.Product.Stock" value="@line.Quantity"
+                               @onchange="e => Cart.SetQuantity(line.Product.Id, int.TryParse(e.Value?.ToString(), out var q) ? q : 0)" />
+                    </td>
+                    <td>@line.Subtotal.ToString("C", Culture)</td>
+                    <td><button class="btn-link" @onclick="() => Cart.Remove(line.Product.Id)">Remover</button></td>
+                </tr>
+            }
+        </tbody>
+        <tfoot><tr><td colspan="3"><strong>Total</strong></td><td colspan="2"><strong>@Cart.Total.ToString("C", Culture)</strong></td></tr></tfoot>
+    </table>
+
+    <h2>Finalizar compra</h2>
+    <EditForm Model="checkout" OnValidSubmit="SubmitAsync" FormName="checkout" class="form">
+        <DataAnnotationsValidator />
+        <label>Nome <InputText @bind-Value="checkout.Name" /></label>
+        <ValidationMessage For="() => checkout.Name" />
+        <label>Email <InputText type="email" @bind-Value="checkout.Email" /></label>
+        <ValidationMessage For="() => checkout.Email" />
+        @if (error is not null)
+        {
+            <p class="alert">@error</p>
+        }
+        <button class="btn" type="submit" disabled="@submitting">Encomendar</button>
+    </EditForm>
+}
+
+@code {
+    private static readonly System.Globalization.CultureInfo Culture = new("pt-PT");
+    private readonly CheckoutModel checkout = new();
+    private OrderDto? order;
+    private string? error;
+    private bool submitting;
+
+    private async Task SubmitAsync()
+    {
+        submitting = true;
+        error = null;
+        try
+        {
+            order = await Catalog.CreateOrderAsync(new CreateOrderRequest(checkout.Name, checkout.Email, Cart.ToOrderItems()));
+            Cart.Clear();
+        }
+        catch (Exception ex) when (ex is HttpRequestException or CatalogApiException)
+        {
+            error = ex is CatalogApiException ? ex.Message : "Serviço indisponível. Tente novamente.";
+        }
+        finally
+        {
+            submitting = false;
+        }
+    }
+
+    private sealed class CheckoutModel
+    {
+        [System.ComponentModel.DataAnnotations.Required(ErrorMessage = "Indique o nome.")]
+        [System.ComponentModel.DataAnnotations.StringLength(200, MinimumLength = 2)]
+        public string Name { get; set; } = string.Empty;
+
+        [System.ComponentModel.DataAnnotations.Required(ErrorMessage = "Indique o email.")]
+        [System.ComponentModel.DataAnnotations.EmailAddress(ErrorMessage = "Email inválido.")]
+        public string Email { get; set; } = string.Empty;
+    }
+}

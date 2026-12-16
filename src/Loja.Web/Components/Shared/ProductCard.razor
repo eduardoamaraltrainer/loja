@@ -1,0 +1,28 @@
+<article class="card">
+    @if (!string.IsNullOrEmpty(Product.ImageUrl))
+    {
+        <img src="@Product.ImageUrl" alt="@Product.Name" loading="lazy" />
+    }
+    <div class="card-body">
+        <h3>@Product.Name</h3>
+        <p class="muted">@Product.Description</p>
+        <div class="card-footer">
+            <span class="price">@Product.Price.ToString("C", Culture)</span>
+            @if (Product.Stock > 0)
+            {
+                <button class="btn" @onclick="() => OnAdd.InvokeAsync(Product)">Adicionar</button>
+            }
+            else
+            {
+                <span class="out-of-stock">Esgotado</span>
+            }
+        </div>
+    </div>
+</article>
+
+@code {
+    private static readonly System.Globalization.CultureInfo Culture = new("pt-PT");
+
+    [Parameter, EditorRequired] public ProductDto Product { get; set; } = default!;
+    [Parameter] public EventCallback<ProductDto> OnAdd { get; set; }
+}

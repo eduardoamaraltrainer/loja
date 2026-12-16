@@ -1,0 +1,30 @@
+@inherits LayoutComponentBase
+@implements IDisposable
+@inject CartService Cart
+
+<header class="topbar">
+    <a class="brand" href="/">🛍️ Loja Moongy</a>
+    <nav>
+        <NavLink href="/" Match="NavLinkMatch.All">Produtos</NavLink>
+        <NavLink href="/admin/produtos">Gestão</NavLink>
+        <NavLink href="/carrinho" class="cart-link">
+            Carrinho <span class="badge" data-testid="cart-count">@Cart.Count</span>
+        </NavLink>
+    </nav>
+</header>
+
+<main class="container">
+    @Body
+</main>
+
+<div id="blazor-error-ui" data-nosnippet>
+    Ocorreu um erro inesperado.
+    <a href="." class="reload">Recarregar</a>
+    <span class="dismiss">🗙</span>
+</div>
+
+@code {
+    protected override void OnInitialized() => Cart.Changed += OnCartChanged;
+    private void OnCartChanged() => InvokeAsync(StateHasChanged);
+    public void Dispose() => Cart.Changed -= OnCartChanged;
+}
