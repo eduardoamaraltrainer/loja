@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Configura no GitHub as aprovações da pipeline:
    - Environment "staging"     (deploy automático, apenas a partir de main)
