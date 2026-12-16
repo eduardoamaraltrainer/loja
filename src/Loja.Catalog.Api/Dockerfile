@@ -8,7 +8,7 @@ RUN dotnet restore src/Loja.Catalog.Api/Loja.Catalog.Api.csproj
 COPY src/Loja.Catalog.Api/ src/Loja.Catalog.Api/
 RUN dotnet publish src/Loja.Catalog.Api/Loja.Catalog.Api.csproj -c Release -o /app/publish --no-restore /p:UseAppHost=false
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
 ENV ASPNETCORE_HTTP_PORTS=8080 \
     DOTNET_RUNNING_IN_CONTAINER=true
