@@ -70,8 +70,16 @@ PR / push main
      deploy-production   ⏸ aguarda aprovação dos revisores do environment "production"
 ```
 
-Em PRs corre tudo até ao build das imagens, sem push nem deploy. O deploy faz `kubectl apply`,
-espera pelo rollout, corre um smoke test (se `APP_URL` estiver definida) e faz rollback automático se falhar.
+Em PRs corre tudo até ao build das imagens, sem push nem deploy.
+
+### Onde é feito o deploy
+
+| Situação | Cluster |
+|---|---|
+| Environment **sem** o secret `KUBE_CONFIG` (por omissão) | Cluster **kind** criado no próprio runner do GitHub Actions. As imagens são carregadas do GHCR, o PostgreSQL recebe uma password aleatória e o smoke test valida a loja e a API via `port-forward`. O cluster é **efémero**: é destruído no fim do job, por isso serve para validar o deploy, não para servir utilizadores. |
+| Environment **com** `KUBE_CONFIG` | Cluster real. Faz `kubectl apply`, espera pelo rollout, smoke test em `APP_URL` (se definida) e rollback automático se falhar. |
+
+Staging e produção podem usar modos diferentes (ex.: staging em kind, produção num cluster real).
 
 ## Configuração no GitHub
 
@@ -96,15 +104,15 @@ Cria:
 | `SONAR_PROJECT_KEY` | variable | repositório | Chave do projeto no Sonar |
 | `SONAR_ORGANIZATION` | variable | repositório | Organização (só SonarCloud) |
 | `SONAR_HOST_URL` | variable | repositório | Opcional, para SonarQube self-hosted (por omissão `https://sonarcloud.io`) |
-| `KUBE_CONFIG` | secret | cada environment | kubeconfig do cluster em **base64** (`[Convert]::ToBase64String([IO.File]::ReadAllBytes("kubeconfig"))`) |
-| `POSTGRES_PASSWORD` | secret | cada environment | Password do PostgreSQL desse ambiente |
+| `KUBE_CONFIG` | secret | cada environment | Opcional: kubeconfig de um cluster real em **base64** (sem ele usa kind no runner) (`[Convert]::ToBase64String([IO.File]::ReadAllBytes("kubeconfig"))`) |
+| `POSTGRES_PASSWORD` | secret | cada environment | Password do PostgreSQL (obrigatória com cluster real; em kind é gerada) |
 | `REGISTRY_PULL_TOKEN` | secret | cada environment | Opcional: PAT com `read:packages` se as imagens GHCR forem privadas |
 | `APP_HOST` | variable | cada environment | Host do Ingress (ex.: `staging.loja.exemplo.pt`) |
 | `APP_URL` | variable | cada environment | URL pública, usada no smoke test e no link do deploy |
 
 No SonarCloud, desative *Automatic Analysis* (a análise é feita pela pipeline) e configure o Quality Gate: a pipeline falha se não passar.
 
-### 3. Requisitos do cluster
+### 3. Requisitos de um cluster real
 
 - Ingress controller **ingress-nginx** (as anotações de sticky session são necessárias para Blazor Server com várias réplicas).
 - StorageClass por omissão (PVC do PostgreSQL).
