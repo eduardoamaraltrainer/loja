@@ -207,6 +207,9 @@ jobs:
     name: Deploy staging
     needs: docker
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/deploy.yml
     with:
       environment: staging
@@ -217,6 +220,9 @@ jobs:
   deploy-production:
     name: Deploy produção
     needs: deploy-staging
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/deploy.yml
     with:
       environment: production   # Environment com "Required reviewers" => aprovação manual

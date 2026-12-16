@@ -18,13 +18,14 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   deploy:
     name: Kubernetes (${{ inputs.environment }})
     runs-on: ubuntu-latest
-    # As regras de proteção do Environment (revisores obrigatórios, wait timer,
-    # branches permitidos) são aplicadas aqui: o job fica em espera até ser aprovado.
+    # As regras de proteção do Environment (revisores obrigatórios, branches
+    # permitidos) são aplicadas aqui: o job fica em espera até ser aprovado.
     environment:
       name: ${{ inputs.environment }}
       url: ${{ vars.APP_URL }}
@@ -35,40 +36,81 @@ jobs:
       NAMESPACE: ${{ inputs.namespace }}
       OVERLAY: k8s/overlays/${{ inputs.environment }}
       TAG: ${{ inputs.image-tag }}
+      KIND_CLUSTER: loja-${{ inputs.environment }}
     steps:
       - uses: actions/checkout@v5
 
-      - uses: azure/setup-kubectl@v4
-
-      - name: Configurar kubeconfig
+      # Com o secret KUBE_CONFIG definido no environment -> cluster remoto.
+      # Sem ele -> cria um cluster kind efémero no próprio runner.
+      - name: Escolher cluster
+        id: cluster
         env:
           KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
         run: |
-          if [ -z "$KUBE_CONFIG" ]; then
-            echo "::error::Secret KUBE_CONFIG (kubeconfig em base64) não definido no environment ${{ inputs.environment }}."
-            exit 1
+          if [ -n "$KUBE_CONFIG" ]; then
+            echo "mode=remote" >> "$GITHUB_OUTPUT"
+            echo "Cluster: remoto (KUBE_CONFIG)"
+          else
+            echo "mode=kind" >> "$GITHUB_OUTPUT"
+            echo "Cluster: kind efémero no runner"
           fi
+
+      # ---------------- cluster remoto ----------------
+      - uses: azure/setup-kubectl@v4
+        if: steps.cluster.outputs.mode == 'remote'
+
+      - name: Configurar kubeconfig
+        if: steps.cluster.outputs.mode == 'remote'
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
           echo "$KUBE_CONFIG" | base64 -d > "$RUNNER_TEMP/kubeconfig"
           chmod 600 "$RUNNER_TEMP/kubeconfig"
           echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
 
+      # ---------------- cluster kind no runner ----------------
+      - name: Criar cluster kind
+        if: steps.cluster.outputs.mode == 'kind'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: ${{ env.KIND_CLUSTER }}
+          wait: 120s
+
+      - name: Carregar imagens no kind
+        if: steps.cluster.outputs.mode == 'kind'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for img in loja-catalog-api loja-web; do
+            docker pull "ghcr.io/${owner}/${img}:${TAG}"
+            kind load docker-image "ghcr.io/${owner}/${img}:${TAG}" --name "$KIND_CLUSTER"
+          done
+
+      # ---------------- comum ----------------
       - name: Namespace e secrets
         env:
+          MODE: ${{ steps.cluster.outputs.mode }}
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
           REGISTRY_PULL_TOKEN: ${{ secrets.REGISTRY_PULL_TOKEN }}
         run: |
           kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
 
           if [ -z "$POSTGRES_PASSWORD" ]; then
-            echo "::error::Secret POSTGRES_PASSWORD não definido no environment ${{ inputs.environment }}."
-            exit 1
+            if [ "$MODE" = "kind" ]; then
+              POSTGRES_PASSWORD="$(openssl rand -hex 16)"   # cluster efémero: password aleatória
+            else
+              echo "::error::Secret POSTGRES_PASSWORD não definido no environment ${{ inputs.environment }}."
+              exit 1
+            fi
           fi
           kubectl -n "$NAMESPACE" create secret generic loja-db \
             --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
             --dry-run=client -o yaml | kubectl apply -f -
 
-          # Opcional: imagens GHCR privadas -> pull secret com PAT (read:packages)
-          if [ -n "$REGISTRY_PULL_TOKEN" ]; then
+          # Opcional (cluster remoto): imagens GHCR privadas -> pull secret com PAT (read:packages)
+          if [ "$MODE" = "remote" ] && [ -n "$REGISTRY_PULL_TOKEN" ]; then
             kubectl -n "$NAMESPACE" create secret docker-registry ghcr-pull \
               --docker-server=ghcr.io \
               --docker-username="${{ github.repository_owner }}" \
@@ -120,9 +162,26 @@ jobs:
           kubectl -n "$NAMESPACE" rollout status statefulset/postgres --timeout=5m
           kubectl -n "$NAMESPACE" rollout status deployment/catalog-api --timeout=5m
           kubectl -n "$NAMESPACE" rollout status deployment/web --timeout=5m
+          kubectl -n "$NAMESPACE" get pods -o wide
 
-      - name: Smoke test
-        if: vars.APP_URL != ''
+      - name: Smoke test (kind, via port-forward)
+        if: steps.cluster.outputs.mode == 'kind'
+        run: |
+          kubectl -n "$NAMESPACE" port-forward svc/web 8080:80 > "$RUNNER_TEMP/pf-web.log" 2>&1 &
+          kubectl -n "$NAMESPACE" port-forward svc/catalog-api 8081:80 > "$RUNNER_TEMP/pf-api.log" 2>&1 &
+          sleep 5
+          set -e
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8081/health/ready; echo
+          count=$(curl -fsS http://localhost:8081/api/products | jq length)
+          echo "Produtos no catálogo: $count"
+          [ "$count" -gt 0 ]
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8080/health/live; echo
+          page=$(curl -fsS http://localhost:8080/)
+          grep -q "Loja Moongy" <<< "$page"
+          echo "✅ Loja e API a responder"
+
+      - name: Smoke test (URL pública)
+        if: steps.cluster.outputs.mode == 'remote' && vars.APP_URL != ''
         run: |
           for i in $(seq 1 10); do
             curl -fsS "${{ vars.APP_URL }}/health/live" && exit 0
@@ -130,17 +189,33 @@ jobs:
           done
           echo "::error::Smoke test falhou"; exit 1
 
-      - name: Rollback em caso de falha
+      - name: Diagnóstico
         if: failure()
+        run: |
+          kubectl -n "$NAMESPACE" get all,pvc,events --sort-by=.metadata.creationTimestamp || true
+          kubectl -n "$NAMESPACE" describe pods || true
+          for d in catalog-api web; do
+            echo "::group::logs $d"; kubectl -n "$NAMESPACE" logs "deploy/$d" --all-containers --tail=100 || true; echo "::endgroup::"
+          done
+
+      - name: Rollback em caso de falha
+        if: failure() && steps.cluster.outputs.mode == 'remote'
         run: |
           kubectl -n "$NAMESPACE" rollout undo deployment/catalog-api || true
           kubectl -n "$NAMESPACE" rollout undo deployment/web || true
 
       - name: Resumo
         if: success()
+        env:
+          MODE: ${{ steps.cluster.outputs.mode }}
         run: |
           {
             echo "### 🚀 Deploy ${{ inputs.environment }}"
+            echo "- Cluster: \`$MODE\`$( [ "$MODE" = kind ] && echo ' (efémero, destruído no fim do job)')"
             echo "- Namespace: \`$NAMESPACE\`"
             echo "- Tag: \`$TAG\`"
+            echo
+            echo '```'
+            kubectl -n "$NAMESPACE" get deploy,statefulset,svc
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
