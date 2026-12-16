@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: loja
+    includeSelectors: false
+resources:
+  - postgres.yaml
+  - catalog-api.yaml
+  - web.yaml
+  - ingress.yaml
+# O Secret "loja-db" (chave POSTGRES_PASSWORD) é criado pela pipeline a partir
+# dos secrets do GitHub Environment; nunca é guardado no repositório.
+# As imagens "loja-catalog-api" e "loja-web" são substituídas no deploy
+# (registry + tag do commit) por .github/workflows/deploy.yml.

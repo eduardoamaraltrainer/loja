@@ -1,0 +1,107 @@
+@page "/admin/produtos"
+@inject ICatalogClient Catalog
+
+<PageTitle>Gestão de produtos · Loja Moongy</PageTitle>
+
+<h1>Gestão de produtos</h1>
+
+@if (error is not null)
+{
+    <p class="alert">@error</p>
+}
+
+<section class="admin">
+    <EditForm Model="form" OnValidSubmit="SaveAsync" FormName="product" class="form">
+        <h2>@(editingId is null ? "Novo produto" : $"Editar produto #{editingId}")</h2>
+        <DataAnnotationsValidator />
+        <label>Nome <InputText @bind-Value="form.Name" /></label>
+        <ValidationMessage For="() => form.Name" />
+        <label>Descrição <InputTextArea @bind-Value="form.Description" /></label>
+        <label>Preço (€) <InputNumber @bind-Value="form.Price" step="0.01" /></label>
+        <ValidationMessage For="() => form.Price" />
+        <label>Stock <InputNumber @bind-Value="form.Stock" /></label>
+        <ValidationMessage For="() => form.Stock" />
+        <label>URL da imagem <InputText @bind-Value="form.ImageUrl" /></label>
+        <ValidationMessage For="() => form.ImageUrl" />
+        <div class="actions">
+            <button class="btn" type="submit">Guardar</button>
+            @if (editingId is not null)
+            {
+                <button class="btn-link" type="button" @onclick="Reset">Cancelar</button>
+            }
+        </div>
+    </EditForm>
+
+    <table class="table">
+        <thead><tr><th>#</th><th>Nome</th><th>Preço</th><th>Stock</th><th></th></tr></thead>
+        <tbody>
+            @foreach (var p in products)
+            {
+                <tr @key="p.Id">
+                    <td>@p.Id</td>
+                    <td>@p.Name</td>
+                    <td>@p.Price.ToString("C", Culture)</td>
+                    <td>@p.Stock</td>
+                    <td>
+                        <button class="btn-link" @onclick="() => Edit(p)">Editar</button>
+                        <button class="btn-link danger" @onclick="() => DeleteAsync(p.Id)">Apagar</button>
+                    </td>
+                </tr>
+            }
+        </tbody>
+    </table>
+</section>
+
+@code {
+    private static readonly System.Globalization.CultureInfo Culture = new("pt-PT");
+    private IReadOnlyList<ProductDto> products = [];
+    private ProductForm form = new();
+    private int? editingId;
+    private string? error;
+
+    protected override Task OnInitializedAsync() => RunAsync(LoadAsync);
+
+    private async Task LoadAsync() => products = await Catalog.GetProductsAsync();
+
+    private Task SaveAsync() => RunAsync(async () =>
+    {
+        if (editingId is { } id)
+            await Catalog.UpdateProductAsync(id, form);
+        else
+            await Catalog.CreateProductAsync(form);
+        Reset();
+        await LoadAsync();
+    });
+
+    private Task DeleteAsync(int id) => RunAsync(async () =>
+    {
+        await Catalog.DeleteProductAsync(id);
+        if (editingId == id) Reset();
+        await LoadAsync();
+    });
+
+    private void Edit(ProductDto p)
+    {
+        editingId = p.Id;
+        form = ProductForm.From(p);
+    }
+
+    private void Reset()
+    {
+        editingId = null;
+        form = new ProductForm();
+    }
+
+    private async Task RunAsync(Func<Task> action)
+    {
+        try
+        {
+            error = null;
+            await action();
+        }
+        catch (Exception ex) when (ex is HttpRequestException or CatalogApiException)
+        {
+            error = ex is CatalogApiException ? ex.Message : "Serviço de catálogo indisponível.";
+        }
+    }
+}

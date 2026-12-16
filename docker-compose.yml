@@ -1,0 +1,44 @@
+# Ambiente local completo:  docker compose up --build
+# Loja: http://localhost:8080   API: http://localhost:8081/api/products
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: loja
+      POSTGRES_USER: loja
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-loja}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loja -d loja"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  catalog-api:
+    build:
+      context: .
+      dockerfile: src/Loja.Catalog.Api/Dockerfile
+    environment:
+      ConnectionStrings__CatalogDb: "Host=postgres;Port=5432;Database=loja;Username=loja;Password=${POSTGRES_PASSWORD:-loja}"
+    ports:
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: src/Loja.Web/Dockerfile
+    environment:
+      Services__CatalogApi: "http://catalog-api:8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      - catalog-api
+
+volumes:
+  pgdata:

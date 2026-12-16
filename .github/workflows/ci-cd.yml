@@ -1,0 +1,225 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  REGISTRY: ghcr.io
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Build + testes (unitários, bUnit e integração com PostgreSQL) + Sonar
+  # ---------------------------------------------------------------------------
+  build-test:
+    name: Build, testes e Sonar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write          # relatório de testes
+      pull-requests: read    # decoração de PR do Sonar
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: loja_tests
+          POSTGRES_USER: loja
+          POSTGRES_PASSWORD: loja
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U loja -d loja_tests"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+      TEST_POSTGRES_CONNECTION: Host=localhost;Port=5432;Database=loja_tests;Username=loja;Password=loja
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # histórico completo para o Sonar (blame / new code)
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - uses: actions/setup-java@v5
+        if: env.SONAR_TOKEN != ''
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restaurar ferramentas e dependências
+        run: |
+          dotnet tool restore
+          dotnet restore Loja.slnx
+
+      - name: Sonar - begin
+        if: env.SONAR_TOKEN != ''
+        run: |
+          args=(
+            /k:"${{ vars.SONAR_PROJECT_KEY }}"
+            /d:sonar.host.url="$SONAR_HOST_URL"
+            /d:sonar.token="$SONAR_TOKEN"
+            /d:sonar.cs.opencover.reportsPaths="TestResults/**/coverage.opencover.xml"
+            /d:sonar.cs.vstest.reportsPaths="TestResults/**/*.trx"
+            /d:sonar.exclusions="**/Migrations/**,**/wwwroot/lib/**"
+            /d:sonar.coverage.exclusions="tests/**,**/Migrations/**,**/Program.cs"
+            /d:sonar.qualitygate.wait=true
+            /d:sonar.qualitygate.timeout=300
+          )
+          if [ -n "${{ vars.SONAR_ORGANIZATION }}" ]; then
+            args+=(/o:"${{ vars.SONAR_ORGANIZATION }}")
+          fi
+          dotnet sonarscanner begin "${args[@]}"
+
+      - name: Build
+        run: dotnet build Loja.slnx -c Release --no-restore
+
+      - name: Testes com cobertura
+        run: >
+          dotnet test Loja.slnx -c Release --no-build
+          --settings coverlet.runsettings
+          --collect "XPlat Code Coverage"
+          --logger trx
+          --results-directory TestResults
+
+      - name: Sonar - end (Quality Gate)
+        if: env.SONAR_TOKEN != ''
+        run: dotnet sonarscanner end /d:sonar.token="$SONAR_TOKEN"
+
+      - name: Relatório de cobertura
+        if: always()
+        run: |
+          dotnet reportgenerator -reports:"TestResults/**/coverage.cobertura.xml" \
+            -targetdir:CoverageReport -reporttypes:"MarkdownSummaryGithub;HtmlInline" || true
+          [ -f CoverageReport/SummaryGithub.md ] && cat CoverageReport/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Publicar resultados dos testes
+        uses: dorny/test-reporter@v2
+        if: always() && github.event.pull_request.head.repo.fork != true
+        with:
+          name: Resultados dos testes
+          path: TestResults/**/*.trx
+          reporter: dotnet-trx
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: |
+            TestResults/**/*.trx
+            CoverageReport/
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # 2. Validação dos manifests Kubernetes
+  # ---------------------------------------------------------------------------
+  k8s-validate:
+    name: Validar manifests K8s
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Instalar kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar xz
+          sudo mv kubeconform /usr/local/bin/
+      - name: kustomize build + kubeconform
+        run: |
+          for env in staging production; do
+            echo "::group::$env"
+            kubectl kustomize "k8s/overlays/$env" | kubeconform -strict -summary -kubernetes-version 1.31.0
+            echo "::endgroup::"
+          done
+
+  # ---------------------------------------------------------------------------
+  # 3. Imagens Docker (push para GHCR apenas fora de PRs)
+  # ---------------------------------------------------------------------------
+  docker:
+    name: Docker (${{ matrix.image }})
+    needs: [build-test, k8s-validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - image: loja-catalog-api
+            dockerfile: src/Loja.Catalog.Api/Dockerfile
+          - image: loja-web
+            dockerfile: src/Loja.Web/Dockerfile
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=sha,format=long,prefix=
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=pr
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          provenance: true
+          sbom: true
+
+  # ---------------------------------------------------------------------------
+  # 4. Deploy staging (automático)  ->  5. Deploy produção (requer aprovação)
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy staging
+    needs: docker
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      namespace: loja-staging
+      image-tag: ${{ github.sha }}
+    secrets: inherit
+
+  deploy-production:
+    name: Deploy produção
+    needs: deploy-staging
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production   # Environment com "Required reviewers" => aprovação manual
+      namespace: loja-prod
+      image-tag: ${{ github.sha }}
+    secrets: inherit

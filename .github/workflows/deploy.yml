@@ -1,0 +1,146 @@
+name: Deploy (reutilizável)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub Environment (staging | production)
+        required: true
+        type: string
+      namespace:
+        description: Namespace Kubernetes
+        required: true
+        type: string
+      image-tag:
+        description: Tag das imagens (SHA do commit)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Kubernetes (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    # As regras de proteção do Environment (revisores obrigatórios, wait timer,
+    # branches permitidos) são aplicadas aqui: o job fica em espera até ser aprovado.
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.APP_URL }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      NAMESPACE: ${{ inputs.namespace }}
+      OVERLAY: k8s/overlays/${{ inputs.environment }}
+      TAG: ${{ inputs.image-tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: azure/setup-kubectl@v4
+
+      - name: Configurar kubeconfig
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          if [ -z "$KUBE_CONFIG" ]; then
+            echo "::error::Secret KUBE_CONFIG (kubeconfig em base64) não definido no environment ${{ inputs.environment }}."
+            exit 1
+          fi
+          echo "$KUBE_CONFIG" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          chmod 600 "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Namespace e secrets
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          REGISTRY_PULL_TOKEN: ${{ secrets.REGISTRY_PULL_TOKEN }}
+        run: |
+          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+
+          if [ -z "$POSTGRES_PASSWORD" ]; then
+            echo "::error::Secret POSTGRES_PASSWORD não definido no environment ${{ inputs.environment }}."
+            exit 1
+          fi
+          kubectl -n "$NAMESPACE" create secret generic loja-db \
+            --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          # Opcional: imagens GHCR privadas -> pull secret com PAT (read:packages)
+          if [ -n "$REGISTRY_PULL_TOKEN" ]; then
+            kubectl -n "$NAMESPACE" create secret docker-registry ghcr-pull \
+              --docker-server=ghcr.io \
+              --docker-username="${{ github.repository_owner }}" \
+              --docker-password="$REGISTRY_PULL_TOKEN" \
+              --dry-run=client -o yaml | kubectl apply -f -
+            kubectl -n "$NAMESPACE" patch serviceaccount default \
+              -p '{"imagePullSecrets":[{"name":"ghcr-pull"}]}'
+          fi
+
+      - name: Gerar manifests (imagens + host)
+        env:
+          APP_HOST: ${{ vars.APP_HOST }}
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          mkdir -p .deploy
+          cat > .deploy/kustomization.yaml <<YAML
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - ../${OVERLAY}
+          images:
+            - name: loja-catalog-api
+              newName: ghcr.io/${owner}/loja-catalog-api
+              newTag: "${TAG}"
+            - name: loja-web
+              newName: ghcr.io/${owner}/loja-web
+              newTag: "${TAG}"
+          YAML
+          if [ -n "$APP_HOST" ]; then
+            cat >> .deploy/kustomization.yaml <<YAML
+          patches:
+            - target: { kind: Ingress, name: loja }
+              patch: |-
+                - op: replace
+                  path: /spec/rules/0/host
+                  value: ${APP_HOST}
+          YAML
+          fi
+          kubectl kustomize .deploy > "$RUNNER_TEMP/manifests.yaml"
+          grep -E '^\s+image:' "$RUNNER_TEMP/manifests.yaml"
+
+      - name: Aplicar
+        run: |
+          kubectl diff -f "$RUNNER_TEMP/manifests.yaml" || true
+          kubectl apply -f "$RUNNER_TEMP/manifests.yaml"
+
+      - name: Aguardar rollout
+        run: |
+          kubectl -n "$NAMESPACE" rollout status statefulset/postgres --timeout=5m
+          kubectl -n "$NAMESPACE" rollout status deployment/catalog-api --timeout=5m
+          kubectl -n "$NAMESPACE" rollout status deployment/web --timeout=5m
+
+      - name: Smoke test
+        if: vars.APP_URL != ''
+        run: |
+          for i in $(seq 1 10); do
+            curl -fsS "${{ vars.APP_URL }}/health/live" && exit 0
+            sleep 6
+          done
+          echo "::error::Smoke test falhou"; exit 1
+
+      - name: Rollback em caso de falha
+        if: failure()
+        run: |
+          kubectl -n "$NAMESPACE" rollout undo deployment/catalog-api || true
+          kubectl -n "$NAMESPACE" rollout undo deployment/web || true
+
+      - name: Resumo
+        if: success()
+        run: |
+          {
+            echo "### 🚀 Deploy ${{ inputs.environment }}"
+            echo "- Namespace: \`$NAMESPACE\`"
+            echo "- Tag: \`$TAG\`"
+          } >> "$GITHUB_STEP_SUMMARY"
