@@ -38,7 +38,7 @@ jobs:
       TAG: ${{ inputs.image-tag }}
       KIND_CLUSTER: loja-${{ inputs.environment }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       # Com o secret KUBE_CONFIG definido no environment -> cluster remoto.
       # Sem ele -> cria um cluster kind efémero no próprio runner.
